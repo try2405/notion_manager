@@ -458,22 +458,23 @@ func setYAMLString(mapping *yaml.Node, key, value string) {
 	)
 }
 
+// isFreePlanType returns true for Notion plan types that do not renew monthly
+// credits on their own (e.g. "personal", "free", or unset).
+func isFreePlanType(planType string) bool {
+	switch strings.ToLower(strings.TrimSpace(planType)) {
+	case "personal", "free", "":
+		return true
+	default:
+		return false
+	}
+}
+
 // isFreePlan returns true if the account is on a free plan where basic credits (200 lifetime)
-// never reset. Paid plans (plus, business, enterprise) have monthly premium credits that reset.
+// never reset. Paid/team plans (team, plus, business, enterprise) may recover or renew.
 func isFreePlan(acc *Account) bool {
 	quota := acc.quotaInfoSnapshot()
 	if quota != nil && (quota.HasPremium || quota.PremiumLimit > 0 || quota.PremiumBalance > 0) {
 		return false
 	}
-	switch strings.ToLower(strings.TrimSpace(acc.PlanType)) {
-	case "personal", "free", "":
-		return true
-	default:
-		// For team plans, check if they actually have a paid subscription
-		// by looking at quota info — if no premium credits exist, treat as free.
-		if quota != nil && !quota.HasPremium {
-			return true
-		}
-		return false
-	}
+	return isFreePlanType(acc.PlanType)
 }
