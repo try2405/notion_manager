@@ -1903,10 +1903,14 @@ func CheckQuota(acc *Account) (*QuotaInfo, error) {
 		return nil, fmt.Errorf("parse V2 response: %w", err)
 	}
 
-	monthlyUsage := v2.PremiumCredits.PerSource.MonthlyAllocated.UsageTotal
-	monthlyLimit := v2.PremiumCredits.PerSource.MonthlyAllocated.Limit
+	monthlyUsage := v2.PremiumCredits.PerSource.MonthlyAllocated.UsageTotal +
+		v2.PremiumCredits.PerSource.MonthlyCommitted.UsageTotal +
+		v2.PremiumCredits.PerSource.YearlyElastic.UsageTotal
+	monthlyLimit := v2.PremiumCredits.PerSource.MonthlyAllocated.Limit +
+		v2.PremiumCredits.PerSource.MonthlyCommitted.Limit +
+		v2.PremiumCredits.PerSource.YearlyElastic.Limit
 	premiumRemaining := v2.PremiumCredits.TotalCreditBalance
-	// Some workspaces report remaining premium via monthlyAllocated usage/limit,
+	// Some workspaces report remaining premium via perSource usage/limit,
 	// while totalCreditBalance can stay at 0.
 	if premiumRemaining <= 0 && monthlyLimit > monthlyUsage {
 		premiumRemaining = monthlyLimit - monthlyUsage
@@ -1914,7 +1918,7 @@ func CheckQuota(acc *Account) (*QuotaInfo, error) {
 
 	// Merge V1 + V2 into QuotaInfo
 	info := &QuotaInfo{
-		IsEligible:        v1.IsEligible,
+		IsEligible:        v1.IsEligible || premiumRemaining > 0,
 		SpaceUsage:        v1.SpaceUsage,
 		SpaceLimit:        v1.SpaceLimit,
 		UserUsage:         v1.UserUsage,
@@ -1926,10 +1930,7 @@ func CheckQuota(acc *Account) (*QuotaInfo, error) {
 		PremiumUsage:   monthlyUsage,
 		PremiumLimit:   monthlyLimit,
 	}
-	info.HasPremium = info.PremiumLimit > 0 ||
-		v2.PremiumCredits.PerSource.MonthlyCommitted.Limit > 0 ||
-		v2.PremiumCredits.PerSource.YearlyElastic.Limit > 0 ||
-		info.PremiumBalance > 0
+	info.HasPremium = info.PremiumLimit > 0 || info.PremiumBalance > 0
 
 	return info, nil
 }
