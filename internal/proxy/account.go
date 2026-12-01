@@ -672,15 +672,8 @@ func (p *AccountPool) applyQuotaInfo(acc *Account, info *QuotaInfo) quotaApplyRe
 	if acc.QuotaExhaustedAt == nil {
 		acc.QuotaExhaustedAt = &now
 	}
-	isFree := false
-	if !(info.HasPremium || info.PremiumLimit > 0 || info.PremiumBalance > 0) {
-		switch strings.ToLower(strings.TrimSpace(acc.PlanType)) {
-		case "personal", "free", "":
-			isFree = true
-		default:
-			isFree = !info.HasPremium
-		}
-	}
+	isFree := !(info.HasPremium || info.PremiumLimit > 0 || info.PremiumBalance > 0) &&
+		isFreePlanType(acc.PlanType)
 	if isFree {
 		acc.PermanentlyExhausted = true
 		res.NowPermanent = true
