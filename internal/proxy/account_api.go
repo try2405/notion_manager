@@ -194,7 +194,7 @@ func DiscoverAccountFromTokenWithOptions(tokenV2 string, options AccountDiscover
 	// Extract space view pointers from user_root
 	spaceViewPointers := spaceViewPointersForUser(userID)
 
-	// Find the best space (AI enabled, non-free preferred)
+	// Collect candidate spaces (fix requestedSpaceID search and select best by plan + quota)
 	type spaceInfo struct {
 		ID          string
 		Name        string
@@ -203,10 +203,8 @@ func DiscoverAccountFromTokenWithOptions(tokenV2 string, options AccountDiscover
 		AIEnabled   bool
 	}
 	var bestSpace *spaceInfo
+	var candidates []spaceInfo
 	for _, ptr := range spaceViewPointers {
-		if requestedSpaceID != "" && ptr.SpaceID != requestedSpaceID {
-			continue
-		}
 		raw, ok := userData.RecordMap.Space[ptr.SpaceID]
 		if !ok {
 			continue
@@ -255,12 +253,35 @@ func DiscoverAccountFromTokenWithOptions(tokenV2 string, options AccountDiscover
 		if requestedSpaceID != "" {
 			if si.ID == requestedSpaceID {
 				bestSpace = &si
+				break
 			}
-			break
+			continue
 		}
-		if bestSpace == nil || (si.AIEnabled && si.PlanType != "free") {
-			bestSpace = &si
+		candidates = append(candidates, si)
+	}
+	var preferredCandidates []spaceInfo
+	if requestedSpaceID == "" && len(candidates) > 0 {
+		// Prefer AI-enabled spaces; among those, prefer paid/team plans over free/personal.
+		preferredCandidates = make([]spaceInfo, 0, len(candidates))
+		for _, si := range candidates {
+			if si.AIEnabled {
+				preferredCandidates = append(preferredCandidates, si)
+			}
 		}
+		if len(preferredCandidates) == 0 {
+			preferredCandidates = candidates
+		}
+		paidCandidates := make([]spaceInfo, 0, len(preferredCandidates))
+		for _, si := range preferredCandidates {
+			if !isFreePlanType(si.PlanType) {
+				paidCandidates = append(paidCandidates, si)
+			}
+		}
+		if len(paidCandidates) > 0 {
+			preferredCandidates = paidCandidates
+		}
+		chosen := preferredCandidates[0]
+		bestSpace = &chosen
 	}
 	if bestSpace == nil {
 		if requestedSpaceID != "" {
@@ -296,6 +317,55 @@ func DiscoverAccountFromTokenWithOptions(tokenV2 string, options AccountDiscover
 	browserID := generateUUIDv4()
 	deviceID := generateUUIDv4()
 
+	// If multiple candidate workspaces remain and no explicit SpaceID was requested,
+	// probe quota for each candidate so we pick the workspace that actually has AI quota.
+	var precheckedQuota *QuotaInfo
+	if requestedSpaceID == "" && len(preferredCandidates) > 1 {
+		bestRank := -1
+		bestScore := -1
+		for i := range preferredCandidates {
+			si := preferredCandidates[i]
+			probeAcc := &Account{
+				TokenV2:       tokenV2,
+				UserID:        userID,
+				UserName:      userName,
+				UserEmail:     userEmail,
+				SpaceID:       si.ID,
+				SpaceName:     si.Name,
+				SpaceViewID:   si.SpaceViewID,
+				PlanType:      si.PlanType,
+				Timezone:      timezone,
+				ClientVersion: DefaultClientVersion,
+				BrowserID:     browserID,
+				DeviceID:      deviceID,
+			}
+			q, qErr := discoveryCheckQuota(probeAcc)
+			rank := 0
+			score := -1
+			if qErr == nil && q != nil {
+				score = basicRemaining(q) + q.PremiumBalance
+				if q.HasPremium && q.PremiumBalance > 0 {
+					rank = 3
+				} else if q.IsEligible {
+					rank = 2
+				} else {
+					rank = 1
+				}
+			}
+			if rank > bestRank || (rank == bestRank && score > bestScore) {
+				bestRank = rank
+				bestScore = score
+				chosen := si
+				bestSpace = &chosen
+				if qErr == nil {
+					precheckedQuota = q
+				} else {
+					precheckedQuota = nil
+				}
+			}
+		}
+	}
+
 	acc := &Account{
 		TokenV2:       tokenV2,
 		UserID:        userID,
@@ -321,13 +391,18 @@ func DiscoverAccountFromTokenWithOptions(tokenV2 string, options AccountDiscover
 		acc.setModels(models)
 	}
 
-	// Step 3: Check quota
-	quota, err := discoveryCheckQuota(acc)
-	if err != nil {
-		log.Printf("[add-account] quota check failed (non-fatal): %v", err)
-	} else {
+	// Step 3: Check quota (reuse probe result if already fetched during multi-space selection)
+	if precheckedQuota != nil {
 		now := time.Now()
-		acc.setQuotaInfo(quota, &now)
+		acc.setQuotaInfo(precheckedQuota, &now)
+	} else {
+		quota, err := discoveryCheckQuota(acc)
+		if err != nil {
+			log.Printf("[add-account] quota check failed (non-fatal): %v", err)
+		} else {
+			now := time.Now()
+			acc.setQuotaInfo(quota, &now)
+		}
 	}
 
 	return acc, nil
@@ -594,6 +669,7 @@ func HandleAddAccount(pool *AccountPool, accountsDir string, auth *DashboardAuth
 		var body struct {
 			TokenV2      string `json:"token_v2"`
 			NotionUserID string `json:"notion_user_id"`
+			SpaceID      string `json:"space_id"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			http.Error(w, `{"error":"invalid request body"}`, http.StatusBadRequest)
@@ -610,6 +686,7 @@ func HandleAddAccount(pool *AccountPool, accountsDir string, auth *DashboardAuth
 		// Discover account info
 		acc, err := DiscoverAccountFromTokenWithOptions(tokenV2, AccountDiscoveryOptions{
 			ActiveUserID: strings.TrimSpace(body.NotionUserID),
+			SpaceID:      strings.TrimSpace(body.SpaceID),
 		})
 		if err != nil {
 			log.Printf("[add-account] discovery failed: %v", err)
@@ -666,20 +743,28 @@ func HandleDeleteAccount(pool *AccountPool, accountsDir string, auth *DashboardA
 		}
 
 		var body struct {
-			Email string `json:"email"`
+			Email     string `json:"email"`
+			AccountID string `json:"account_id"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			http.Error(w, `{"error":"invalid request body"}`, http.StatusBadRequest)
 			return
 		}
 		email := strings.TrimSpace(body.Email)
-		if email == "" {
-			http.Error(w, `{"error":"email is required"}`, http.StatusBadRequest)
+		reqAccountID := strings.TrimSpace(body.AccountID)
+		if email == "" && reqAccountID == "" {
+			http.Error(w, `{"error":"email or account_id is required"}`, http.StatusBadRequest)
 			return
 		}
 
-		// Remove from pool and get account_id for file deletion
-		acc := pool.GetByEmail(email)
+		// Remove from pool (use GetAccountByEmail/FindByAccountID so exhausted accounts can also be deleted)
+		var acc *Account
+		if reqAccountID != "" {
+			acc = pool.FindByAccountID(reqAccountID)
+		}
+		if acc == nil && email != "" {
+			acc = pool.GetAccountByEmail(email)
+		}
 		if acc == nil {
 			w.WriteHeader(http.StatusNotFound)
 			json.NewEncoder(w).Encode(map[string]string{"error": "account not found in pool"})
@@ -687,7 +772,11 @@ func HandleDeleteAccount(pool *AccountPool, accountsDir string, auth *DashboardA
 		}
 		acc.EnsureAccountID()
 		accountID := acc.AccountID
-		pool.RemoveAccountByEmail(email)
+		if accountID != "" {
+			pool.RemoveAccountByAccountID(accountID)
+		} else {
+			pool.RemoveAccountByEmail(email)
+		}
 
 		// Delete file by account_id
 		if accountID != "" {
@@ -701,7 +790,7 @@ func HandleDeleteAccount(pool *AccountPool, accountsDir string, auth *DashboardA
 			}
 		}
 
-		log.Printf("[delete-account] removed: %s (account_id=%s)", email, accountID)
+		log.Printf("[delete-account] removed: %s (account_id=%s)", acc.UserEmail, accountID)
 		json.NewEncoder(w).Encode(map[string]string{"status": "ok"})
 	}
 }
